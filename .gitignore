@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.venv/
+venv/
+ENV/
+.env
+.idea/
+.vscode/
+*.png
+*.webp
+*.txt
+build/
+dist/
+mysql_sqlparser.spec
