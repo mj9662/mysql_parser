@@ -1215,7 +1215,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       } else {
         // Pattern 2: comma or newline separated key=val, key2=val2
-        const lines = rawText.split(/[,\n]/);
+        const lines = rawText.split(/[,\\n]/);
         lines.forEach(line => {
           const eqIdx = line.indexOf('=');
           if (eqIdx !== -1) {
