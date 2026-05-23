@@ -1597,8 +1597,7 @@ if FLASK_AVAILABLE:
         if not sql:
             return {"error": "No SQL provided."}
 
-        # Format / beautify slightly
-        # Basic SQL formatting rules
+        # ── 1. SQL Formatting ──────────────────────────────────────────────
         formatted = sql
         formatted = re.sub(r'\s+SELECT\s+', '\nSELECT ', formatted, flags=re.IGNORECASE)
         formatted = re.sub(r'\s+FROM\s+', '\nFROM ', formatted, flags=re.IGNORECASE)
@@ -1609,15 +1608,303 @@ if FLASK_AVAILABLE:
         formatted = re.sub(r'\s+ORDER\s+BY\s+', '\nORDER BY ', formatted, flags=re.IGNORECASE)
         formatted = re.sub(r'\s+LEFT\s+JOIN\s+', '\nLEFT JOIN ', formatted, flags=re.IGNORECASE)
         formatted = re.sub(r'\s+INNER\s+JOIN\s+', '\nINNER JOIN ', formatted, flags=re.IGNORECASE)
+        formatted = re.sub(r'\s+RIGHT\s+JOIN\s+', '\nRIGHT JOIN ', formatted, flags=re.IGNORECASE)
+        formatted = re.sub(r'\s+CROSS\s+JOIN\s+', '\nCROSS JOIN ', formatted, flags=re.IGNORECASE)
+        formatted = re.sub(r'\s+JOIN\s+', '\nJOIN ', formatted, flags=re.IGNORECASE)
+        formatted = re.sub(r'\s+HAVING\s+', '\nHAVING ', formatted, flags=re.IGNORECASE)
+        formatted = re.sub(r'\s+LIMIT\s+', '\nLIMIT ', formatted, flags=re.IGNORECASE)
 
-        # Render parsed results
-        html_out = (
+        sql_panel = (
             "<div class='result-panel'>"
-            "<div class='panel-header'><span class='panel-title'>Normalized SQL (Formatted)</span></div>"
+            "<div class='panel-header'><span class='panel-title'>📝 Formatted SQL</span></div>"
             f"<div style='padding: 16px;'><pre class='sql-block'>{html.escape(formatted)}</pre></div>"
             "</div>"
         )
-        return {"html": html_out}
+
+        # ── 2. Table Name Extraction from SQL ─────────────────────────────
+        # Capture table names after: FROM, JOIN (LEFT/RIGHT/INNER/CROSS/FULL), INTO, UPDATE, TABLE
+        table_pattern = re.compile(
+            r'(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+([`"\[]?\w+[`"\]]?)(?:\s+(?:AS\s+)?\w+)?',
+            re.IGNORECASE
+        )
+        raw_tables = table_pattern.findall(sql)
+        # Deduplicate, strip backticks, lowercase-normalize
+        skip_keywords = {'select', 'where', 'and', 'or', 'on', 'set', 'values', 'null', 'not', 'in', 'dual'}
+        tables = []
+        seen = set()
+        for t in raw_tables:
+            clean = t.strip('`"[]')
+            if clean.lower() not in skip_keywords and clean not in seen:
+                tables.append(clean)
+                seen.add(clean)
+
+        if not tables:
+            # No table found — just return formatted sql
+            return {"html": sql_panel}
+
+        # ── 3. Try DB connection to get metadata ──────────────────────────
+        cfg = _get_cfg_from_request()
+        db_sections_html = ""
+
+        try:
+            conn = session_state.get_or_create_connection(cfg)
+            schema_name = cfg.database or ""
+
+            for table_name in tables:
+                # Determine schema: use explicit schema if dot present, else current schema
+                if "." in table_name:
+                    parts = table_name.split(".", 1)
+                    t_schema, t_name = parts[0], parts[1]
+                else:
+                    t_schema = schema_name
+                    t_name = table_name
+
+                section_html = f"<div style='margin-bottom: 28px;'>"
+                section_html += (
+                    f"<div style='font-size:15px; font-weight:700; color:var(--accent-text);"
+                    f" padding: 10px 16px; background: var(--surface-overlay);"
+                    f" border-left: 3px solid var(--accent); border-radius: 6px 6px 0 0; margin-bottom:0;'>"
+                    f"🗂 테이블: <code style='color:var(--text);'>{html.escape(table_name)}</code></div>"
+                )
+
+                # ── 3-1. Table Info ────────────────────────────────────────
+                try:
+                    with conn.cursor() as cur:
+                        table_info_sql = """
+                            SELECT
+                                TABLE_NAME,
+                                ENGINE,
+                                TABLE_ROWS,
+                                AVG_ROW_LENGTH,
+                                DATA_LENGTH,
+                                INDEX_LENGTH,
+                                AUTO_INCREMENT,
+                                TABLE_COLLATION,
+                                CREATE_TIME,
+                                UPDATE_TIME,
+                                TABLE_COMMENT
+                            FROM INFORMATION_SCHEMA.TABLES
+                            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                        """
+                        cur.execute(table_info_sql, (t_schema, t_name))
+                        ti_row = cur.fetchone()
+                        ti_cols = [d[0] for d in cur.description]
+
+                    if ti_row:
+                        def fmt_size(b):
+                            if b is None: return "N/A"
+                            b = int(b)
+                            if b >= 1024*1024: return f"{b/1024/1024:.1f} MB"
+                            if b >= 1024: return f"{b/1024:.1f} KB"
+                            return f"{b} B"
+
+                        ti = dict(zip(ti_cols, ti_row))
+                        section_html += (
+                            "<div style='padding:12px 16px; background:var(--surface); border:1px solid var(--border); margin-bottom:2px;'>"
+                            "<div style='font-size:12px; font-weight:600; color:var(--text-muted); margin-bottom:8px;'>① 테이블 기본 정보</div>"
+                            "<div style='display:grid; grid-template-columns: repeat(auto-fill, minmax(220px,1fr)); gap:8px;'>"
+                        )
+                        info_items = [
+                            ("Engine",          ti.get("ENGINE") or "N/A"),
+                            ("예상 행 수 (Rows)", f"{int(ti['TABLE_ROWS']):,}" if ti.get("TABLE_ROWS") is not None else "N/A"),
+                            ("Avg Row Length",  f"{int(ti['AVG_ROW_LENGTH']):,} B" if ti.get("AVG_ROW_LENGTH") is not None else "N/A"),
+                            ("Data Size",       fmt_size(ti.get("DATA_LENGTH"))),
+                            ("Index Size",      fmt_size(ti.get("INDEX_LENGTH"))),
+                            ("Auto Increment",  str(ti.get("AUTO_INCREMENT") or "N/A")),
+                            ("Collation",       ti.get("TABLE_COLLATION") or "N/A"),
+                            ("생성 시각",        str(ti.get("CREATE_TIME") or "N/A")),
+                            ("마지막 Update",    str(ti.get("UPDATE_TIME") or "N/A")),
+                            ("Comment",         ti.get("TABLE_COMMENT") or "-"),
+                        ]
+                        for label, val in info_items:
+                            section_html += (
+                                f"<div style='background:var(--surface-overlay); border-radius:6px; padding:8px 10px;'>"
+                                f"<div style='font-size:10px; color:var(--text-muted); margin-bottom:2px;'>{html.escape(label)}</div>"
+                                f"<div style='font-size:12px; color:var(--text); font-weight:500;'>{html.escape(str(val))}</div>"
+                                f"</div>"
+                            )
+                        section_html += "</div></div>"
+                    else:
+                        section_html += f"<div style='padding:10px 16px; color:var(--text-muted); font-size:12px;'>⚠️ 테이블 '{html.escape(table_name)}' 을 현재 DB({html.escape(t_schema)})에서 찾을 수 없습니다.</div>"
+                except Exception as e:
+                    section_html += f"<div style='padding:10px 16px; color:#ff7b72; font-size:12px;'>테이블 정보 조회 오류: {html.escape(str(e))}</div>"
+
+                # ── 3-2. Index Info ───────────────────────────────────────
+                try:
+                    with conn.cursor() as cur:
+                        show_idx_sql = f"SHOW INDEX FROM `{t_schema}`.`{t_name}`"
+                        cur.execute(show_idx_sql)
+                        idx_cols = [d[0] for d in cur.description]
+                        idx_rows = cur.fetchall()
+
+                    if idx_rows:
+                        # Group by index name
+                        from collections import OrderedDict
+                        idx_map = OrderedDict()
+                        for row in idx_rows:
+                            r = dict(zip(idx_cols, row))
+                            iname = r.get("Key_name", "")
+                            if iname not in idx_map:
+                                idx_map[iname] = {
+                                    "non_unique": r.get("Non_unique", ""),
+                                    "index_type": r.get("Index_type", ""),
+                                    "columns": [],
+                                    "cardinality": [],
+                                    "collation": [],
+                                    "comment": r.get("Index_comment", ""),
+                                }
+                            idx_map[iname]["columns"].append(r.get("Column_name", ""))
+                            idx_map[iname]["cardinality"].append(str(r.get("Cardinality", "?")))
+                            idx_map[iname]["collation"].append(str(r.get("Collation", "?")))
+
+                        section_html += (
+                            "<div style='padding:12px 16px; background:var(--surface); border:1px solid var(--border); margin-top:2px; margin-bottom:2px;'>"
+                            "<div style='font-size:12px; font-weight:600; color:var(--text-muted); margin-bottom:8px;'>② 인덱스 정보</div>"
+                            "<div class='table-scroll'><table class='query-result-table'>"
+                            "<thead><tr>"
+                            "<th>Index Name</th><th>Unique</th><th>Type</th>"
+                            "<th>Columns (순서)</th><th>Cardinality</th><th>Comment</th>"
+                            "</tr></thead><tbody>"
+                        )
+                        for iname, iinfo in idx_map.items():
+                            is_unique = "✅ Unique" if iinfo["non_unique"] == 0 else "—"
+                            is_pk = iname == "PRIMARY"
+                            row_style = "color: var(--accent-text); font-weight: 700;" if is_pk else ""
+                            idx_display = "🔑 PRIMARY" if is_pk else html.escape(iname)
+                            section_html += (
+                                f"<tr style='{row_style}'>"
+                                f"<td>{idx_display}</td>"
+                                f"<td>{is_unique}</td>"
+                                f"<td>{html.escape(iinfo['index_type'])}</td>"
+                                f"<td style='color:var(--success); font-weight:600;'>"
+                                f"{html.escape(', '.join(iinfo['columns']))}</td>"
+                                f"<td style='text-align:right;'>{html.escape(', '.join(iinfo['cardinality']))}</td>"
+                                f"<td style='color:var(--text-muted); font-size:11px;'>{html.escape(iinfo['comment'] or '-')}</td>"
+                                f"</tr>"
+                            )
+                        section_html += "</tbody></table></div></div>"
+                    else:
+                        section_html += "<div style='padding:10px 16px; color:var(--text-muted); font-size:12px;'>ℹ️ 인덱스가 없습니다.</div>"
+                except Exception as e:
+                    section_html += f"<div style='padding:10px 16px; color:#ff7b72; font-size:12px;'>인덱스 조회 오류: {html.escape(str(e))}</div>"
+
+                # ── 3-3. Table Statistics (InnoDB) ────────────────────────
+                try:
+                    with conn.cursor() as cur:
+                        stats_sql = """
+                            SELECT
+                                s.TABLE_NAME,
+                                s.LAST_UPDATE,
+                                s.N_ROWS,
+                                s.CLUSTERED_INDEX_SIZE,
+                                s.SUM_OF_OTHER_INDEX_SIZES
+                            FROM mysql.innodb_table_stats s
+                            WHERE s.DATABASE_NAME = %s AND s.TABLE_NAME = %s
+                        """
+                        cur.execute(stats_sql, (t_schema, t_name))
+                        stat_row = cur.fetchone()
+                        stat_cols = [d[0] for d in cur.description]
+
+                    if stat_row:
+                        st = dict(zip(stat_cols, stat_row))
+                        # page size is typically 16KB
+                        page_kb = 16
+                        ci_pages = int(st.get("CLUSTERED_INDEX_SIZE") or 0)
+                        oi_pages = int(st.get("SUM_OF_OTHER_INDEX_SIZES") or 0)
+                        section_html += (
+                            "<div style='padding:12px 16px; background:var(--surface); border:1px solid var(--border); margin-top:2px; border-radius: 0 0 6px 6px;'>"
+                            "<div style='font-size:12px; font-weight:600; color:var(--text-muted); margin-bottom:8px;'>③ 통계 정보 (mysql.innodb_table_stats)</div>"
+                            "<div style='display:grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr)); gap:8px;'>"
+                        )
+                        stat_items = [
+                            ("통계 최종 수집 시각",  str(st.get("LAST_UPDATE") or "N/A")),
+                            ("통계 기준 행 수 (N_ROWS)", f"{int(st['N_ROWS']):,}" if st.get("N_ROWS") is not None else "N/A"),
+                            ("클러스터 인덱스 크기", f"{ci_pages:,} pages (~{ci_pages*page_kb/1024:.1f} MB)"),
+                            ("기타 인덱스 크기",     f"{oi_pages:,} pages (~{oi_pages*page_kb/1024:.1f} MB)"),
+                        ]
+                        for label, val in stat_items:
+                            section_html += (
+                                f"<div style='background:var(--surface-overlay); border-radius:6px; padding:8px 10px;'>"
+                                f"<div style='font-size:10px; color:var(--text-muted); margin-bottom:2px;'>{html.escape(label)}</div>"
+                                f"<div style='font-size:12px; color:var(--text); font-weight:500;'>{html.escape(str(val))}</div>"
+                                f"</div>"
+                            )
+                        section_html += "</div></div>"
+                    else:
+                        # Fallback: try INFORMATION_SCHEMA.TABLE_STATISTICS (Percona/MariaDB)
+                        section_html += (
+                            "<div style='padding:10px 16px; background:var(--surface); border:1px solid var(--border);"
+                            " margin-top:2px; border-radius: 0 0 6px 6px; color:var(--text-muted); font-size:12px;'>"
+                            "ℹ️ InnoDB 통계 정보를 찾을 수 없습니다 (비InnoDB 테이블이거나 ANALYZE TABLE이 아직 수행되지 않았을 수 있습니다)."
+                            "</div>"
+                        )
+                except Exception:
+                    # mysql.innodb_table_stats 접근 권한 없을 수 있음 → INFORMATION_SCHEMA 방식으로 fallback
+                    try:
+                        with conn.cursor() as cur:
+                            fb_sql = """
+                                SELECT TABLE_ROWS, CREATE_TIME, UPDATE_TIME, CHECK_TIME
+                                FROM INFORMATION_SCHEMA.TABLES
+                                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                            """
+                            cur.execute(fb_sql, (t_schema, t_name))
+                            fb_row = cur.fetchone()
+                        if fb_row:
+                            section_html += (
+                                "<div style='padding:12px 16px; background:var(--surface); border:1px solid var(--border);"
+                                " margin-top:2px; border-radius: 0 0 6px 6px;'>"
+                                "<div style='font-size:12px; font-weight:600; color:var(--text-muted); margin-bottom:8px;'>"
+                                "③ 통계 정보 (INFORMATION_SCHEMA 기반 — 권한 제한으로 대체)</div>"
+                                "<div style='display:grid; grid-template-columns: repeat(auto-fill, minmax(200px,1fr)); gap:8px;'>"
+                            )
+                            fb_items = [
+                                ("예상 행 수 (TABLE_ROWS)", f"{int(fb_row[0]):,}" if fb_row[0] is not None else "N/A"),
+                                ("테이블 생성 시각",         str(fb_row[1] or "N/A")),
+                                ("마지막 갱신 시각",         str(fb_row[2] or "N/A")),
+                                ("마지막 CHECK 시각",       str(fb_row[3] or "N/A")),
+                            ]
+                            for label, val in fb_items:
+                                section_html += (
+                                    f"<div style='background:var(--surface-overlay); border-radius:6px; padding:8px 10px;'>"
+                                    f"<div style='font-size:10px; color:var(--text-muted); margin-bottom:2px;'>{html.escape(label)}</div>"
+                                    f"<div style='font-size:12px; color:var(--text); font-weight:500;'>{html.escape(str(val))}</div>"
+                                    f"</div>"
+                                )
+                            section_html += "</div></div>"
+                    except Exception as e2:
+                        section_html += f"<div style='padding:10px 16px; color:#ff7b72; font-size:12px;'>통계 조회 오류: {html.escape(str(e2))}</div>"
+
+                section_html += "</div>"
+                db_sections_html += section_html
+
+        except Exception as conn_err:
+            db_sections_html = (
+                f"<div style='padding:12px 16px; color:var(--text-muted); background:var(--surface);"
+                f" border:1px solid var(--border); border-radius:6px; margin-top:12px;'>"
+                f"⚠️ DB에 연결되지 않아 테이블/인덱스/통계 정보를 조회할 수 없습니다.<br>"
+                f"<span style='font-size:11px;'>{html.escape(str(conn_err))}</span></div>"
+            )
+
+        # ── 4. Compose Final HTML ──────────────────────────────────────────
+        tables_badge_html = " ".join(
+            f"<span style='background:rgba(31,111,235,.2); color:var(--accent-text);"
+            f" border:1px solid rgba(31,111,235,.4); border-radius:4px; padding:2px 8px; font-size:11px;'>"
+            f"🗂 {html.escape(t)}</span>"
+            for t in tables
+        )
+
+        meta_panel = (
+            "<div class='result-panel' style='margin-top:16px;'>"
+            "<div class='panel-header'>"
+            f"<span class='panel-title'>🔍 테이블 메타데이터 &amp; 인덱스 분석</span>"
+            f"<span style='font-size:11px; color:var(--text-muted); margin-left:10px;'>감지된 테이블: {tables_badge_html}</span>"
+            "</div>"
+            f"<div style='padding: 16px;'>{db_sections_html}</div>"
+            "</div>"
+        )
+
+        return {"html": sql_panel + meta_panel}
+
 
     @app.route("/api/explain", methods=["POST"])
     def api_explain():
