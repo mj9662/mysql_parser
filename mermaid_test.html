@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Mermaid Test</title>
+  <script src="mermaid.min.js"></script>
+  <style>
+    body { background: #0d1117; color: #c9d1d9; font-family: monospace; padding: 20px; }
+    .box { border: 1px solid #30363d; padding: 16px; margin: 16px 0; border-radius: 6px; }
+    h2 { color: #58a6ff; }
+    pre { background: #161b22; padding: 10px; overflow: auto; }
+    .status { padding: 8px; border-radius: 4px; margin: 8px 0; }
+    .ok { background: rgba(46,164,79,0.2); color: #3fb950; }
+    .err { background: rgba(218,54,55,0.2); color: #ff7b72; }
+  </style>
+</head>
+<body>
+<h1>Mermaid 렌더 진단 페이지</h1>
+<div id="status" class="status">초기화 중...</div>
+
+<div class="box">
+<h2>1. Mermaid 라이브러리 로드 상태</h2>
+<div id="lib-info"></div>
+</div>
+
+<div class="box">
+<h2>2. 사용자 시나리오 (classicmodels)</h2>
+<pre id="src1"></pre>
+<div id="out1" class="mermaid-target"></div>
+</div>
+
+<div class="box">
+<h2>3. Mermaid 공식 샘플 (대조군)</h2>
+<pre id="src2"></pre>
+<div id="out2" class="mermaid-target"></div>
+</div>
+
+<script>
+const userText = `erDiagram
+    CUSTOMERS {
+        int customernumber PK
+        varchar addressline1
+        varchar addressline2
+        varchar city
+        varchar contactfirstname
+        varchar contactlastname
+        varchar country
+        decimal creditlimit
+        varchar customername
+        varchar phone
+        varchar postalcode
+        int salesrepemployeenumber
+        varchar state
+    }
+    ORDERDETAILS {
+        int ordernumber PK,FK
+        varchar productcode PK
+        smallint orderlinenumber
+        decimal priceeach
+        int quantityordered
+    }
+    ORDERS {
+        int ordernumber PK
+        int customernumber FK
+        text comments
+        date orderdate
+        date requireddate
+        date shippeddate
+        varchar status
+    }
+    CUSTOMERS ||--o{ ORDERS : "customerNumber s65"
+    ORDERS ||--o{ ORDERDETAILS : "orderNumber s80"`;
+
+const officialSample = `erDiagram
+    CUSTOMER ||--o{ ORDER : places
+    ORDER ||--|{ LINE-ITEM : contains
+    CUSTOMER {
+        string name
+        string custNumber
+        string sector
+    }
+    ORDER {
+        int orderNumber
+        string deliveryAddress
+    }`;
+
+document.getElementById('src1').textContent = userText;
+document.getElementById('src2').textContent = officialSample;
+
+const statusEl = document.getElementById('status');
+const libInfoEl = document.getElementById('lib-info');
+
+window.addEventListener('load', async () => {
+  if (!window.mermaid) {
+    statusEl.className = 'status err';
+    statusEl.textContent = '❌ window.mermaid 없음 - mermaid.min.js 로드 실패';
+    return;
+  }
+
+  libInfoEl.innerHTML =
+    '✓ window.mermaid 있음<br>' +
+    '✓ mermaid.render 타입: ' + (typeof window.mermaid.render) + '<br>' +
+    '✓ Mermaid 버전: ' + (window.mermaid.version || window.mermaid.mermaidAPI?.version || '알 수 없음');
+
+  try {
+    window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'loose' });
+  } catch (e) {
+    libInfoEl.innerHTML += '<br>⚠️ initialize 오류: ' + e.message;
+  }
+
+  async function tryRender(divId, src, label) {
+    const div = document.getElementById(divId);
+    try {
+      const { svg } = await window.mermaid.render(divId + '-svg-' + Date.now(), src);
+      div.innerHTML = svg;
+      console.log('[' + label + '] 렌더 성공: ' + svg.length + ' chars');
+      return true;
+    } catch (e) {
+      div.innerHTML = '<div class="status err">렌더 실패: ' + e.message + '</div>';
+      console.error('[' + label + '] 렌더 실패:', e);
+      return false;
+    }
+  }
+
+  const ok1 = await tryRender('out1', userText, '사용자 시나리오');
+  const ok2 = await tryRender('out2', officialSample, '공식 샘플');
+
+  if (ok1 && ok2) {
+    statusEl.className = 'status ok';
+    statusEl.textContent = '✅ 모든 렌더 성공 — Mermaid 및 우리 ERD 출력 모두 유효';
+  } else if (ok2 && !ok1) {
+    statusEl.className = 'status err';
+    statusEl.textContent = '❌ 공식 샘플은 OK, 우리 ERD 출력만 실패 — 구문 문제';
+  } else if (!ok2) {
+    statusEl.className = 'status err';
+    statusEl.textContent = '❌ Mermaid 자체가 동작 안 함';
+  }
+});
+</script>
+</body>
+</html>

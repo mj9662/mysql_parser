@@ -14,4 +14,9 @@ ENV/
 *.txt
 build/
 dist/
+!dist/mysql_sqlparser.exe
 mysql_sqlparser.spec
+ai_profiles.json
+connection_profiles.json
+*.csv
+.claude/
