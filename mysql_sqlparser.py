@@ -103,6 +103,10 @@ class ConnectionState:
         self.conn = None
         self.cursor = None
         self.active_cfg = None
+        # MySQL thread/connection id of the cached connection — used by the
+        # cancel endpoint to issue KILL QUERY from a separate connection,
+        # since a blocked cursor.execute() can't be interrupted in-place.
+        self.connection_id = None
 
     def get_or_create_connection(self, cfg: MySQLConfig):
         if not PYMYSQL_AVAILABLE:
@@ -132,6 +136,14 @@ class ConnectionState:
             autocommit=True,
         )
         self.active_cfg = cfg
+        # Cache the MySQL CONNECTION_ID so /api/cancel can KILL QUERY it later
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT CONNECTION_ID()")
+                row = cur.fetchone()
+                self.connection_id = int(row[0]) if row else None
+        except Exception:
+            self.connection_id = None
         return self.conn
 
     def _is_same_config(self, cfg: MySQLConfig):
@@ -160,6 +172,7 @@ class ConnectionState:
                 pass
             self.conn = None
             self.active_cfg = None
+            self.connection_id = None
 
 
 session_state = ConnectionState()
@@ -5214,12 +5227,58 @@ if FLASK_AVAILABLE:
 
     @app.route("/api/cancel", methods=["POST"])
     def api_cancel():
-        # Connection closing or thread interruption
+        """Cancel the currently running query.
+
+        Sending `cursor.execute()` is blocking in pymysql, so just closing the
+        connection from another thread won't necessarily stop MySQL's work.
+        The reliable way is to open a SEPARATE connection and run
+        `KILL QUERY <connection_id>`. MySQL then immediately aborts the
+        in-flight statement, the blocked execute() raises an OperationalError,
+        and the original request returns.
+        """
+        cfg = session_state.active_cfg
+        thread_id = session_state.connection_id
+        kill_result = None
+        killed = False
+
+        # 1) Kill the running query on the server side via a fresh connection
+        if cfg and thread_id and PYMYSQL_AVAILABLE:
+            try:
+                killer = pymysql.connect(
+                    host=cfg.host,
+                    port=cfg.port,
+                    user=cfg.user,
+                    password=cfg.password,
+                    database=cfg.database,
+                    connect_timeout=5,
+                    autocommit=True,
+                )
+                try:
+                    with killer.cursor() as cur:
+                        cur.execute(f"KILL QUERY {int(thread_id)}")
+                    kill_result = f"KILL QUERY {thread_id} 전송 완료"
+                    killed = True
+                finally:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                kill_result = f"KILL 실패: {e}"
+
+        # 2) Also force-close our cached connection so the blocked execute()
+        #    unwinds even if KILL couldn't be sent (e.g., no thread_id cached).
         try:
             session_state.close()
-            return {"status": "cancelled"}
-        except Exception as e:
-            return {"error": str(e)}
+        except Exception:
+            pass
+
+        return {
+            "status": "cancelled",
+            "killed": killed,
+            "thread_id": thread_id,
+            "detail": kill_result or "캐시된 연결을 닫았습니다. (KILL 보낼 thread_id 없음)",
+        }
 
     # --- AI Integration Routes ---
     # call_ai_api, prompt templates, and context builder live in ai_client.py
